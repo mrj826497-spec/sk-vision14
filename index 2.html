@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SK Vision</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="SK Vision">
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#05060a;color:#e8ecff;font:15px/1.4 -apple-system,system-ui,sans-serif;overflow:hidden;touch-action:manipulation}
+#app{position:fixed;inset:0;display:none}
+.eye{position:relative;flex:1;overflow:hidden;background:#000}
+.eye video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.scr{position:absolute;aspect-ratio:16/9;transform:translate(-50%,-50%);border-radius:10px;overflow:hidden;background:#000;
+ box-shadow:0 0 0 2px rgba(120,160,255,.5),0 10px 40px rgba(60,100,255,.45)}
+.scr.grab{box-shadow:0 0 0 3px #7cf,0 0 60px rgba(100,200,255,.8)}
+.scr iframe{width:100%;height:100%;border:0;pointer-events:none}
+.cur{position:absolute;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;border:3px solid #7cf;pointer-events:none;display:none;transition:background .1s}
+.cur.pinch{background:rgba(120,220,255,.7);border-color:#fff}
+#app.vr .eye{width:50%;flex:none}
+#app:not(.vr) #eyeR{display:none}
+#app.vr #eyeL{border-right:2px solid #000}
+#hud{position:fixed;left:0;right:0;bottom:max(14px,env(safe-area-inset-bottom));display:flex;gap:8px;justify-content:center;flex-wrap:wrap;padding:0 10px;z-index:5}
+#hud.hide{display:none}
+button{font:600 14px system-ui;color:#e8ecff;background:rgba(20,24,40,.78);border:1px solid rgba(140,170,255,.4);border-radius:999px;padding:10px 16px;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+button:active{background:rgba(70,110,255,.6)}
+#status{position:fixed;top:max(10px,env(safe-area-inset-top));left:0;right:0;text-align:center;font-size:12px;opacity:.85;z-index:5;pointer-events:none;text-shadow:0 1px 4px #000}
+#intro{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:30px;
+ background:radial-gradient(circle at 50% 30%,#18204a,#05060a 70%);z-index:10}
+#intro h1{margin:0;font-size:44px;letter-spacing:.04em;background:linear-gradient(90deg,#7cf,#a8f);-webkit-background-clip:text;background-clip:text;color:transparent}
+#intro p{margin:0;max-width:320px;opacity:.75}
+#go{font-size:18px;padding:14px 34px;background:linear-gradient(90deg,#3a6bff,#8a4bff);border:0}
+</style>
+</head>
+<body>
+<div id="intro">
+  <h1>SK Vision</h1>
+  <p>Phone mixed reality: camera passthrough, hand tracking and a floating YouTube screen.</p>
+  <p style="font-size:13px;opacity:.55">Pinch to grab the screen and move it. Pinch with both hands to resize.</p>
+  <button id="go">Enter</button>
+  <div id="err" style="color:#f88;font-size:13px;max-width:300px"></div>
+</div>
+
+<div id="app">
+  <div class="eye" id="eyeL"></div>
+  <div class="eye" id="eyeR"></div>
+</div>
+<div id="status"></div>
+<div id="hud" class="hide">
+  <button id="bPlay">Play/Pause</button>
+  <button id="bUrl">Video</button>
+  <button id="bVr">VR mode</button>
+  <button id="bCen">Recenter</button>
+</div>
+
+<script type="module">
+import {HandLandmarker, FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
+
+const $ = s => document.querySelector(s);
+const app = $('#app'), hud = $('#hud'), statusEl = $('#status');
+let vid = 'jfKfPfyJRdk', vr = false, stream = null, landmarker = null;
+const st = {wx:.5, wy:.5, sw:.5};          // screen: world position (fractions) + width fraction
+const gyro = {ref:null, dx:0, dy:0, on:false};
+const eyes = [];
+
+const ytId = s => (s.match(/(?:v=|youtu\.be\/|embed\/|shorts\/|live\/)([\w-]{11})/) || (/^[\w-]{11}$/.test(s) ? [0,s] : null) || [])[1];
+const src = muted => `https://www.youtube.com/embed/${vid}?autoplay=1&playsinline=1&controls=0&rel=0&modestbranding=1&enablejsapi=1&loop=1&playlist=${vid}&mute=${muted?1:0}`;
+
+function buildEye(root, muted){
+  root.innerHTML = '';
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.setAttribute('playsinline',''); v.autoplay = true; v.srcObject = stream;
+  const s = document.createElement('div'); s.className = 'scr';
+  const f = document.createElement('iframe'); f.allow = 'autoplay; encrypted-media'; f.src = src(muted); s.appendChild(f);
+  const cs = [0,1].map(()=>{const c=document.createElement('div'); c.className='cur'; return c});
+  root.append(v, s, ...cs); v.play().catch(()=>{});
+  return {root, v, s, f, cs};
+}
+function build(){
+  eyes.length = 0;
+  eyes.push(buildEye($('#eyeL'), false));
+  if(vr) eyes.push(buildEye($('#eyeR'), true));   // right eye muted, same video
+}
+
+// ---------- gyro ----------
+function wrap(a){ a%=360; return a>180?a-360:a<-180?a+360:a }
+function onOrient(e){
+  if(e.alpha==null) return;
+  const ang = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+  const land = Math.abs(ang)===90 || Math.abs(ang)===270;
+  const pitch = land ? (ang===90||ang===-270 ? -e.gamma : e.gamma) : e.beta - 90;
+  const cur = {a:e.alpha, p:pitch};
+  if(!gyro.ref) gyro.ref = cur;
+  gyro.on = true;
+  const fovH = land ? 65 : 45, fovV = land ? 45 : 65;
+  gyro.dx = wrap(cur.a - gyro.ref.a)/fovH;
+  gyro.dy = (cur.p - gyro.ref.p)/fovV;
+}
+async function startGyro(){
+  try{
+    if(typeof DeviceOrientationEvent!=='undefined' && DeviceOrientationEvent.requestPermission){
+      if(await DeviceOrientationEvent.requestPermission()!=='granted') return;
+    }
+    addEventListener('deviceorientation', onOrient);
+  }catch(e){}
+}
+
+// ---------- render ----------
+function layout(){
+  const dx = gyro.on ? gyro.dx : 0, dy = gyro.on ? gyro.dy : 0;
+  const x = grab.id!=null ? grab.x : st.wx + dx, y = grab.id!=null ? grab.y : st.wy + dy;
+  eyes.forEach(e=>{
+    e.s.style.left = x*100+'%'; e.s.style.top = y*100+'%'; e.s.style.width = st.sw*100+'%';
+    e.s.classList.toggle('grab', grab.id!=null);
+  });
+}
+
+// ---------- hand tracking ----------
+const grab = {id:null, ox:0, oy:0, x:.5, y:.5};
+const sm = [{x:0,y:0,p:false,seen:false},{x:0,y:0,p:false,seen:false}];
+let scale0 = null, lastT = -1;
+
+function mapPt(l){            // video landmark -> container fraction (object-fit: cover)
+  const e = eyes[0], W = e.root.clientWidth, H = e.root.clientHeight, vw = e.v.videoWidth||1280, vh = e.v.videoHeight||720;
+  const k = Math.max(W/vw, H/vh);
+  return {x:(l.x*vw*k + (W-vw*k)/2)/W, y:(l.y*vh*k + (H-vh*k)/2)/H};
+}
+const d2 = (a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+
+function frame(){
+  requestAnimationFrame(frame);
+  const e0 = eyes[0];
+  if(!e0) return;
+  if(landmarker && e0.v.readyState>=2 && e0.v.currentTime!==lastT){
+    lastT = e0.v.currentTime;
+    let res; try{ res = landmarker.detectForVideo(e0.v, performance.now()); }catch(_){ res = null }
+    const hands = res ? res.landmarks : [];
+    for(let i=0;i<2;i++){
+      const h = hands[i], s = sm[i];
+      if(!h){ s.seen = false; continue; }
+      const tip = mapPt(h[8]), th = mapPt(h[4]);
+      const size = d2(h[0], h[9]) || .1;
+      const r = d2(h[4], h[8]) / size;
+      s.p = s.p ? r < .55 : r < .32;                 // hysteresis
+      const px = (tip.x+th.x)/2, py = (tip.y+th.y)/2;
+      if(!s.seen){ s.x = px; s.y = py; s.seen = true }
+      s.x += (px-s.x)*.5; s.y += (py-s.y)*.5;
+    }
+    for(let i=0;i<2;i++) if(i>=hands.length) sm[i].seen = false;
+    interact();
+  }
+  eyes.forEach(e=>e.cs.forEach((c,i)=>{
+    const s = sm[i];
+    c.style.display = s.seen ? 'block' : 'none';
+    c.style.left = s.x*100+'%'; c.style.top = s.y*100+'%';
+    c.classList.toggle('pinch', s.p);
+  }));
+  layout();
+}
+
+function interact(){
+  const a = sm[0], b = sm[1];
+  const dx = gyro.on ? gyro.dx : 0, dy = gyro.on ? gyro.dy : 0;
+  const cx = st.wx+dx, cy = st.wy+dy, w = st.sw, h = w*9/16*(eyes[0].root.clientWidth/eyes[0].root.clientHeight);
+  // two-hand pinch = resize
+  if(a.seen && b.seen && a.p && b.p){
+    const d = d2(a,b);
+    if(scale0==null) scale0 = {d, sw:st.sw};
+    st.sw = Math.min(.95, Math.max(.15, scale0.sw*d/scale0.d));
+    grab.id = null; return;
+  }
+  scale0 = null;
+  // one-hand pinch = grab and move
+  const hand = [a,b].find(s=>s.seen && s.p);
+  if(hand){
+    if(grab.id==null){
+      const inside = Math.abs(hand.x-cx) < w*.6 && Math.abs(hand.y-cy) < h*.6;
+      if(inside){ grab.id = 1; grab.ox = hand.x-cx; grab.oy = hand.y-cy }
+    }
+    if(grab.id!=null){ grab.x = hand.x-grab.ox; grab.y = hand.y-grab.oy }
+  } else if(grab.id!=null){
+    st.wx = grab.x - dx; st.wy = grab.y - dy; grab.id = null;
+  }
+}
+
+// ---------- controls ----------
+const post = f => eyes.forEach(e=>e.f.contentWindow.postMessage(JSON.stringify({event:'command',func:f,args:''}),'*'));
+let playing = true;
+$('#bPlay').onclick = ()=>{ playing=!playing; post(playing?'playVideo':'pauseVideo') };
+$('#bUrl').onclick = ()=>{
+  const id = ytId(prompt('Paste a YouTube link') || '');
+  if(id){ vid = id; build() }
+};
+$('#bVr').onclick = ()=>{
+  vr = !vr; app.classList.toggle('vr', vr); build();
+  statusEl.textContent = vr ? 'Slot your phone into a headset. Tap anywhere to show buttons.' : '';
+  if(vr) hud.classList.add('hide');
+};
+$('#bCen').onclick = ()=>{ gyro.ref = null; st.wx = .5; st.wy = .5; st.sw = .5 };
+app.addEventListener('click', ()=>hud.classList.toggle('hide'));
+
+$('#go').onclick = async ()=>{
+  const err = $('#err'); err.textContent = '';
+  try{
+    startGyro();
+    stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});
+  }catch(e){ err.textContent = 'Camera blocked: allow camera access in Safari and make sure the page is on https.'; return }
+  $('#intro').style.display = 'none'; app.style.display = 'flex'; hud.classList.remove('hide');
+  build(); frame();
+  statusEl.textContent = 'Loading hand tracking...';
+  try{
+    const fs = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const opts = d => ({baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate:d},runningMode:'VIDEO',numHands:2});
+    try{ landmarker = await HandLandmarker.createFromOptions(fs, opts('GPU')) }
+    catch(_){ landmarker = await HandLandmarker.createFromOptions(fs, opts('CPU')) }
+    statusEl.textContent = 'Pinch the screen to move it';
+    setTimeout(()=>{ if(!vr) statusEl.textContent='' }, 4000);
+  }catch(e){ statusEl.textContent = 'Hand tracking failed to load. Check your connection.' }
+};
+</script>
+</body>
+</html>
